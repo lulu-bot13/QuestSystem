@@ -1,0 +1,168 @@
+--// Services
+local replicatedStorage = game:GetService("ReplicatedStorage")
+
+--// Modules
+local playerDataHandler = require(game.ServerScriptService.QuestService.PlayerData.PlayerDataHandler)
+local questsConfigurations = require(game.ServerScriptService.QuestService.Configurations.QuestsConfigurations)
+local questsModule = require(script.QuestSystem) --> Requiring to access
+
+--// Remotes
+local remoteFunctions = replicatedStorage.RemoteFunctions
+local remoteEvents = replicatedStorage.RemoteEvents
+
+local loadQuestsRemote: RemoteEvent = remoteEvents.LoadQuests
+local requestQuestsRemote: RemoteFunction = remoteFunctions.RequestQuests
+local rejectQuest: RemoteFunction = remoteFunctions.RejectQuest
+
+local questSystemInit: BindableEvent = replicatedStorage.QuestSystemStart
+
+local allQuests = questsConfigurations.quests --> The quests data
+
+--// Configurations
+local numberOfQuests = questsConfigurations.numberOfQuestsShown --> Number of quest that will show up on join
+numberOfQuests = numberOfQuests == "All" and #allQuests or numberOfQuests
+
+local questsDataKey = questsConfigurations.questsDataKey
+
+-- Initialize quest observer DO NOT DELETE!!!
+local questsObserver = require(script.QuestObserver)
+
+--[[
+	Gets the availiable quests for the player
+	
+	@param player The player that the data is needed from to give quest
+	
+	@return shuffledArray An array of quests that were shuffled
+		using Fisher-Yates
+]]
+
+local function shuffleQuestTable(): {}
+	local convertedArray = {}
+	
+	-- Turning the allquest dictionary into an array to shuffle
+	
+	for i, v in ipairs(allQuests) do
+		table.insert(convertedArray, i)
+	end
+	
+	local shuffledArray = {}
+	
+	-- Shuffling the array
+	Random.new():Shuffle(convertedArray)
+	for i, v in (convertedArray) do
+
+		-- Getting the quest from the index
+		local quest = allQuests[v]
+		table.insert(shuffledArray, quest)
+	end
+	
+	return shuffledArray
+end
+
+
+--[[
+	Loading the quests that should appear on the player's GUI
+	
+	@param player The player instance
+]]
+local function loadQuest(player: Player): {}
+	local playerQuestsData = playerDataHandler.GetData(player, questsDataKey)
+	
+	local activeQuests = {}
+	
+	-- Finding the questData with its questId in the active table
+	for questId, activeTable in playerQuestsData.Active do
+		local questInfo = nil
+		
+		for _, quest in allQuests do
+			if quest.ID == questId then
+				questInfo = quest
+				break
+			end
+		end
+		
+		if questInfo then
+			table.insert(activeQuests, questInfo)
+		end
+	end
+	
+	local numberOfQuestToFind = numberOfQuests - #activeQuests
+	
+	-- Shuffled table
+	local shuffledTable = shuffleQuestTable()
+	-- Quest that will be displayed for player
+	local rolledQuests = {}
+	
+	--[[
+		Add the quest that are already active inside rolled quest to
+		return to client
+	]]
+	
+	for i, v in activeQuests do
+		table.insert(rolledQuests, v)
+	end
+	-- Looping through to get quest
+	local i = 1
+	
+	if numberOfQuestToFind == 1 then
+		local quest = shuffledTable[1]
+		table.insert(rolledQuests, quest)
+		return rolledQuests
+	end
+	
+	while #rolledQuests < numberOfQuestToFind and i <= #shuffledTable do
+		local quest = shuffledTable[i]
+		-- Only add if the player doesn't already have it active
+		if not playerQuestsData.Active[quest.ID] then
+			table.insert(rolledQuests, quest)
+		end
+
+		i += 1
+	end
+	
+	return rolledQuests
+end
+
+-- Starting the quest system
+questSystemInit.Event:Connect(function(player: Player)
+	-- Getting the player data
+	local playerQuestsData = playerDataHandler.GetData(player, questsDataKey)
+	
+	if not playerQuestsData then
+		warn("Player data not found")
+		return
+	end
+	
+	local selectedQuests = loadQuest(player, playerQuestsData)
+	loadQuestsRemote:FireClient(player, selectedQuests, playerQuestsData)
+	
+	-- Startup the active quests
+	questsModule.Init(player, playerQuestsData)
+end)
+
+-- Handle the quest requested remote
+requestQuestsRemote.OnServerInvoke = function(player: Player, questId)
+	-- Error check
+	if not player then
+		warn("Player not found")
+		return nil
+	end
+	
+	local playerQuestsData = playerDataHandler.GetData(player, questsDataKey)
+	if not playerQuestsData then
+		warn("Player data not found")
+		return nil
+	end
+	-- Starting specific quest
+	local success, delta = questsModule.StartQuest(player, playerQuestsData, questId)
+	-- Returning delta to update GUI in QuestLoader
+	return success, delta
+end
+
+-- Returning a new quest since that one was rejected
+rejectQuest.OnServerInvoke = function(player, quest)
+	local questId = quest.ID
+	local selectedQuest = shuffleQuestTable()[1]
+	
+	return selectedQuest
+end

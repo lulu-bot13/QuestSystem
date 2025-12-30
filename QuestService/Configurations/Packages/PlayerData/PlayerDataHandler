@@ -1,0 +1,219 @@
+
+--// Services
+local players = game:GetService("Players")
+local replicatedStorage = game:GetService("ReplicatedStorage")
+
+--// Modules
+local profileService = require(script.ProfileService)
+local questsConfigurations = require(game.ServerScriptService.QuestService.Configurations.QuestsConfigurations)
+--// Remotes
+local getDataRemote = replicatedStorage.RemoteFunctions.GetData
+local setDataRemote = replicatedStorage.RemoteFunctions:WaitForChild("SetData")
+
+local questSystemInit = replicatedStorage.QuestSystemStart --> Remote that starts the system
+
+local questsDataKey = questsConfigurations.questsDataKey --> Using the data key from the configurations
+
+local DataTemplate = {
+	Cash = 0,
+	[questsDataKey] = {
+		Active = {}	
+	},
+}
+
+--Creating a profile store
+local profileStore = profileService.GetProfileStore(
+	"PlayerData1",
+	DataTemplate
+)
+local profiles = {}
+
+local debug = false
+local cleanData = false
+
+local PlayerDataHandler = {}
+
+-- Debug printing
+local function debugPrint(message: string): ()
+	if not debug then return end
+	print(message)
+end
+
+-- Function to set offline data for a player if needed
+local function setOfflineData(userId: number, newData: {}): ()
+	local profileKey = "Player_" .. userId
+	profileStore:GlobalUpdateProfileAsync(profileKey, function(globalUpdates)
+		globalUpdates:AddActiveUpdate({
+			Type = "SetData",
+			Data = newData
+		})
+	end)
+end
+
+-- Saving Data
+local function SaveData(player: Player): ()
+	local profile = profiles[player]
+	local leaderstats = player:FindFirstChild("leaderstats")
+	-- Saving leaderstats
+	for _, stat in leaderstats:GetChildren() do
+		if stat:IsA("IntValue") and profile.Data[stat.Name] ~= nil then
+			profile.Data[stat.Name] = stat.Value
+		end
+	end
+	
+	debugPrint("Data saved for", player.Name)
+end
+
+-- Loading data on join
+function PlayerDataHandler.LoadData(player: Player): ()
+	local profile = profiles[player]
+	if not profile or not profile.Data then
+		warn("[LoadData] No profile data for", player.Name)
+		return
+	end
+	
+	if cleanData then
+		profile.Data = DataTemplate
+	end
+	
+	-- Add new leaderstats here
+	local leaderstats = Instance.new("Folder", player)
+	leaderstats.Name = "leaderstats"
+	
+	local Cash = Instance.new("IntValue", leaderstats)
+	Cash.Name = "Cash"
+	Cash.Value = profile.Data.Cash or DataTemplate.Cash
+	
+	--Handle stat changed events here
+	if Cash then
+		Cash:GetPropertyChangedSignal("Value"):Connect(function()
+			profile.Data.Cash = Cash.Value
+		end)
+	end
+	
+	debugPrint("Data loaded for", player.Name)
+end
+
+-- Function to set data in profile.Data
+function PlayerDataHandler.SetData(player: Player, key, value): boolean
+	local profile = profiles[player]
+	assert(profile.Data[key], string.format("The key '%s' does not exist!", key))
+
+	local leaderstats = player:FindFirstChild("leaderstats")
+	local CashStat: IntValue = leaderstats:FindFirstChild("Cash")
+
+	if type(key) == "table" and key == "Quests" then
+		if type(value) == "table" then --> Making sure it is a quest
+			profile.Data[key][value.ID] = value --> Updating the quest information
+		end
+	end
+
+	profile.Data[key] = value 
+	
+	-- Updating a leaderstat with the same key
+	local keyStat = player.leaderstats:FindFirstChild(tostring(key))
+	if keyStat then
+		keyStat.Value = value
+	end
+
+	return true
+end
+
+-- Function to get data from profile.Data
+function PlayerDataHandler.GetData(player: Player, key: string, value: any?): result
+	local profile = profiles[player]
+	
+	if not profile then
+		return nil
+	end
+	
+	local result
+	local success, err = pcall(function()   
+		-- Returning whole data if no key is provided
+		if not key then
+			result = profile.Data
+			return
+		end
+		
+		-- Returning the value if it exist
+		if value then
+			result = profile.Data[key][value]
+			return
+		end
+		
+		-- Returning key
+		result = profile.Data[key]
+		return
+	end)
+
+	-- Return result
+	if success then
+		return result
+	else
+		warn(err)
+	end
+end
+
+-- On player added function
+function PlayerDataHandler.OnPlayerAdded(player: Player): ()
+	local profile = profileStore:LoadProfileAsync("Player_"..player.UserId)
+
+	if profile ~= nil then
+
+		profile:AddUserId(player.UserId)
+		profile:Reconcile()
+
+		profile:ListenToRelease(function()
+			profiles[player] = nil
+			player:Kick("Player has been released")
+		end)
+
+		if player:IsDescendantOf(players) == true then
+			profiles[player] = profile
+			
+			-- Add functions here
+			PlayerDataHandler.LoadData(player)
+			
+			--Starting the quest system
+			questSystemInit:Fire(player)
+		else
+			profile:Release()
+		end
+	else
+		player:Kick("Something went wrong with the profile")
+	end
+
+	if not profile then
+		return
+	end
+end
+
+-- Handle player removing event
+function PlayerDataHandler.OnPlayerRemoving(player: Player): ()
+	local profile = profiles[player]
+	if profile then
+		SaveData(player)
+		profile:Release()
+	end
+end
+
+-- Handle game shutdown
+game:BindToClose(function()
+	for _, player in pairs(players:GetPlayers()) do
+		local profile = profiles[player]
+		if profile then
+			SaveData(player)
+			profile:Release()
+		end
+	end
+end)
+
+
+--// Connecting events
+setDataRemote.OnServerInvoke = PlayerDataHandler.SetData
+getDataRemote.OnServerInvoke = PlayerDataHandler.GetData
+
+players.PlayerAdded:Connect(PlayerDataHandler.OnPlayerAdded)
+players.PlayerRemoving:Connect(PlayerDataHandler.OnPlayerRemoving)
+
+return PlayerDataHandler

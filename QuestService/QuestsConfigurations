@@ -1,0 +1,69 @@
+--[[
+	ID: The way the game will keep track of what quest the player has active
+	Type: The type of quest it is
+	Objective: A table that will hold all the objectives for the quest
+	Rewards: Table of rewards that will be granted on completion
+]]
+export type quest = {
+	ID: string,
+	Type: string,
+	Objectives: {},
+	Rewards: {}
+}
+
+local Configurations = {}
+
+local questsDataKey = "Quests" --> The key that will be used for the quest datastore
+local numberOfQuestsShown = "All" --> The amount of quests that will be displayed on GUI | "All" for all
+
+-- Different types of objectives for quick acess --
+local OBJECTIVE_TYPES = {
+	Run = "Run",
+	Jump = "Jump",
+	Collect = "Collect",
+	TalkToNpc = "TalkToNpc",
+	Kill = "Kill",
+}
+
+-- The quest data that will be used for the quests --
+local quests: {[number] : quest} = {
+	[1] = {
+		ID = "jump_3",
+
+		Objectives = {
+			[1] = {
+				Type = OBJECTIVE_TYPES.Jump,
+				Amount = 3,
+			}
+		},
+
+		Rewards = {
+			Cash = 100
+		}
+	},
+
+	[2] = {
+		ID = "run_10",
+
+		Objectives = {
+			[1] = {
+				Type = OBJECTIVE_TYPES.Run,
+				Amount = 10
+			}
+
+		},
+
+		Rewards = {
+			Cash = 20
+		}
+	},
+
+}
+
+
+Configurations.quests = quests
+Configurations.OBJECTIVE_TYPES = OBJECTIVE_TYPES
+Configurations.questsDataKey = questsDataKey
+Configurations.numberOfQuestsShown = numberOfQuestsShown
+
+return Configurations

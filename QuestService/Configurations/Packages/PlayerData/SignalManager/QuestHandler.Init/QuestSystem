@@ -1,0 +1,353 @@
+--// Services
+local replicatedStorage = game:GetService("ReplicatedStorage")
+local serverScriptService = game:GetService("ServerScriptService")
+
+local questService = serverScriptService.QuestService
+--// Modules
+local playerDataHandler = require(questService.PlayerData.PlayerDataHandler)
+local questSignalsManager = require(questService.SignalManager.QuestSignalsManager)
+local questsConfigurations = require(questService.Configurations.QuestsConfigurations)
+
+--// Remotes
+local remoteFunctions = replicatedStorage.RemoteFunctions
+local remoteEvents = replicatedStorage.RemoteEvents
+
+local loadQuestsRemote: RemoteEvent = remoteEvents.LoadQuests
+local requestQuestsRemote: RemoteFunction = remoteFunctions.RequestQuests
+local updateProgress = remoteEvents.UpdateProgress
+
+local QuestService = {}
+
+--// Types
+export type questData = {
+	Objectives: { [number]: {
+		Type: string,
+		Amount: number,
+		ExtraData: table?
+		} 
+	},
+	Progresses: { [number]: number },
+	Active: { [string]: boolean },
+	Complete: boolean,
+	StartTime: number,
+	EndTime: number?
+}
+
+QuestService.quests = questsConfigurations.quests
+
+--// Constants
+local OBJECTIVE_TYPES = questsConfigurations.OBJECTIVE_TYPES
+local questsDataKey = questsConfigurations.questsDataKey
+
+--[[
+	Initialize the quests
+	@param player The player instance
+]]
+function QuestService.Init(player: Player, playerQuestsData)
+	if not playerQuestsData then warn("Quest data is nil") return end
+
+	local listenersActive = {} --> Table to keep track of the listeners that are already active
+	for id, questData in playerQuestsData do
+		local objectives = questData.Objectives or {}
+		
+		-- Skipping the "Active" table
+		if id == "Active" then continue end
+		
+		--[[
+			Checking if the quest is NOT complete and if 
+			a listener hasn't already been set previously
+		]]
+		if questData.Complete then
+			continue
+		else
+			-- Start listeners
+			for i, objective in questData.Objectives do
+				if not listenersActive[objective.Type] then
+
+					-- Start the listener
+					QuestService.UpdateListenerState(player, objective.Type, "Start")
+					listenersActive[objective.Type] = objective.Type
+				end
+
+			end
+		end
+	end
+end
+
+--[[
+	Getting the quest information from quests table
+	@param questId Identification of quest info
+]]
+function QuestService.getQuest(questId: string)
+	assert(questId, "questId is missing!")
+	
+	local quest = nil
+	
+	for i, v in QuestService.quests do
+		if v.ID == questId then
+			quest = v
+			break
+		end
+	end
+	
+	return quest
+end
+
+--[[
+	Quest Start function to add the data into player data
+	@param player The player instance
+	@param questId Identifier of the quest data
+	@return true Successfully started quest
+	@return questDelta Info to update GUI
+]]
+function QuestService.StartQuest(player: Player, playerQuestsData, questId: string): (boolean, table) 
+	assert(questId, "questId is missing!")
+	assert(player, "Player is missing!")
+	assert(playerQuestsData, "playerQuestsData is missing!")
+	-- Getting the information for the quest
+	local requestedQuest = QuestService.getQuest(questId)
+
+	if requestedQuest == nil then
+		warn("Couldn't find requestedQuest with questId: " .. questId)
+		return false
+	end
+
+	local questData = playerQuestsData[questId]
+	
+	local listenersActive = {} --> Table to keep track of the listeners that are already active
+	-- Creating new quest data
+	if questData == nil then
+		
+		-- Table to keep track of quest objectives
+		local progressTable: {[number]: number} = {}
+		local activeTable: {[string]: boolean} = {}
+		
+		for i, objective in ipairs(requestedQuest.Objectives) do
+			progressTable[i] = 0
+			activeTable[objective.Type] = true
+		end
+		
+		-- Quest information
+		questData = {
+			ID = questId,
+			Objectives = requestedQuest.Objectives,
+			Progresses = progressTable,
+			Active = activeTable,
+			Complete = false,
+			StartTime = os.time(),
+			EndTime = nil,
+		} :: questData
+		
+		playerQuestsData[questId] = questData
+		playerQuestsData.Active[questId] = questData.Active
+		playerDataHandler.SetData(player, questsDataKey, playerQuestsData)
+		
+		local questDelta = {
+			questId = questId,
+			objectives = questData.Objectives,
+			Progresses = questData.Progresses,
+		}
+		
+		-- Start listeners
+		for i, objective in questData.Objectives do
+			if not listenersActive[objective.Type] then
+
+				-- Start the listener
+				QuestService.UpdateListenerState(player, objective.Type, "Start")
+				listenersActive[objective.Type] = objective.Type
+			end
+		end
+		
+		return true, questDelta
+	else
+		warn("This quest has already been collected")
+		return false, nil
+	end
+end
+
+--[[
+	Check if there are remaining types running on same listener
+	If not, stop the listener
+	@param player
+	@param objectiveType The type of the objective
+]]
+function QuestService.UpdateListenerState(player: Player, objectiveType: string, mode: string?): ()
+	local playerQuestsData = playerDataHandler.GetData(player, questsDataKey)
+	if not playerQuestsData or not playerQuestsData.Active then
+		return
+	end
+	
+	if mode == "Start" then
+		questSignalsManager.FireStartListener(player, objectiveType)
+	end
+	
+	for id, activeTable in playerQuestsData.Active do
+		-- Check if any quest of this type is active
+		for questType, active in activeTable do
+			
+			if questType == objectiveType and active then
+				return -- Still active somewhere, do nothing
+			end
+		end
+	end
+
+	-- No active objectives of this type left so stop listener
+	questSignalsManager.FireStopListener(player, objectiveType)
+end
+
+--[[
+	Validating if the objective can be updated
+	
+	@param questType The type of quest that the progress will be updated for
+	@param objective The objective table that contains Type and Amount or more
+	@param extraData More data if the objective is a special one
+]]
+local function validateProgressUpdate(questType: string, objective: table, extraData: table?)
+	if objective.Type ~= questType then
+		return false
+	end
+
+	if extraData then
+		if extraData.ItemId and objective.ItemId then
+			if objective.ItemId ~= extraData.ItemId then
+				return false
+			end
+		end
+		
+		if objective.NpcId and extraData.NpcId then
+			if objective.NpcId ~= extraData.NpcId then
+				return false
+			end
+		end
+	end
+
+	return true
+end
+
+-- Make sure all objectives are complete before marking quest complete
+local function areAllObjectivesComplete(questData: {}): boolean
+	for _, active in questData.Active do
+		if active then
+			return false
+		end
+	end
+	return true
+end
+
+--[[
+	Add progress to the objectives of same type still running
+	@param player
+	@param questType
+	@param extraData
+	
+	@param amount The amount that the current progress will be increased by
+]]
+function QuestService.AddProgress(player: Player, questType: string, extraData: table?, amount: number): ()
+	if extraData ~= nil and typeof(extraData) ~= "table" then
+		print("Extra data param is missing!")
+	end
+	
+	-- Get the player quest data from playerDataHandler
+	local playerQuestsData = playerDataHandler.GetData(player, questsDataKey)
+
+	for id, questData in playerQuestsData do
+		if id == "Active" then continue end -- Skip since Active key isn't needed
+		if questData["Complete"] == true then continue end -- Skip if quest is already completed
+		
+		local quest = QuestService.getQuest(id)
+		if not quest then continue end
+		
+		-- Loop through objectives
+		for i, objective in ipairs(quest.Objectives) do
+			if not questData.Active[objective.Type] then
+				continue
+			end
+			
+			local canUpdate = validateProgressUpdate(questType, objective, extraData)	
+			if not canUpdate then
+				continue
+			end
+			
+			-- Increase the progress
+			questData.Progresses[i] += amount
+			local completed = false
+			
+			local questDelta = {
+				questId = id,
+				objectives = questData.Objectives,
+				Progresses = questData.Progresses,
+			}
+			
+			-- Update the GUI
+			updateProgress:FireClient(player, questDelta, completed)
+
+			if questData.Progresses[i] >= objective.Amount then
+				questData.Active[objective.Type] = false
+			
+				-- Stop listener if unused
+				QuestService.UpdateListenerState(player, objective.Type)
+
+				-- Now check if ALL objectives are done
+				if areAllObjectivesComplete(questData) then
+					QuestService.QuestCompleted(player, id, playerQuestsData)
+					completed = true
+				end
+	
+				-- Update GUI again
+				updateProgress:FireClient(player, questDelta, completed)
+			end
+			
+			if extraData and extraData.recursive == false then
+				break
+			end
+		end
+	end
+	--Updating the player data
+	playerDataHandler.SetData(player, questsDataKey, playerQuestsData)
+end
+
+--[[
+	Quests completed function updating the player data
+	@param player Player instance
+	@param questId The id of the quest
+]]
+function QuestService.QuestCompleted(player: Player, questId: string, playerQuestsData: {}): ()
+	
+	-- Get quest information
+	local quest = QuestService.getQuest(questId)
+	
+	-- Grant player their rewards
+	local rewards = quest.Rewards
+	for key, value in rewards do
+		local currentCurrency = playerDataHandler.GetData(player, key)
+		playerDataHandler.SetData(player, tostring(key), currentCurrency + value)
+	end
+	
+	-- Update the quest data
+	playerQuestsData[questId] = nil
+	playerQuestsData.Active[questId] = nil
+end
+
+
+-- Event listeners --
+questSignalsManager.PlayerJumped:Connect(function(player: Player)
+	QuestService.AddProgress(player, OBJECTIVE_TYPES.Jump, nil, 1)
+end)
+
+questSignalsManager.PlayerRunning:Connect(function(player: Player)
+	QuestService.AddProgress(player, OBJECTIVE_TYPES.Run, nil, 1)
+end)
+
+questSignalsManager.PlayerTalkedToNpc:Connect(function(player: Player, npcId: string)
+	QuestService.AddProgress(player, OBJECTIVE_TYPES.TalkToNpc, npcId, 1)
+end)
+
+questSignalsManager.PlayerKilled:Connect(function(player: Player, npcId: string)
+	QuestService.AddProgress(player, OBJECTIVE_TYPES.Kill, npcId, 1)
+end)
+
+questSignalsManager.UpdateQuest:Connect(function(player: Player, objectiveType: string, extraData: table?, amount: number)
+	QuestService.AddProgress(player, objectiveType, extraData, amount)
+end)
+
+return QuestService

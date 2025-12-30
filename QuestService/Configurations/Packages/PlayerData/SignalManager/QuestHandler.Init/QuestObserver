@@ -1,0 +1,178 @@
+--//Services
+local players = game:GetService("Players")
+local runService = game:GetService("RunService")
+
+local questSignalsManager = require(game.ServerScriptService.QuestService.SignalManager.QuestSignalsManager)
+local questsConfigurations = require(game.ServerScriptService.QuestService.Configurations.QuestsConfigurations)
+
+local OBJECTIVE_TYPES = questsConfigurations.OBJECTIVE_TYPES
+
+local QuestObserver = {}
+
+export type ActiveConnections = {
+	[Player]: {
+		[string]: RBXScriptConnection
+	}
+}
+
+local activeConnections: ActiveConnections = {}
+
+--[[
+	@param player The player parameter to get information from the character
+	@return character, humanoid
+]]
+local function getCharacterAndHumanoid(player: Player): (character, humanoid)
+	local character = player.Character or player.CharacterAdded:Wait()
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if character and humanoid then
+		return character, humanoid
+	end
+	
+	return nil
+end
+
+--[[
+	Setup jumps connection listener
+	@param player The player parameter for character information
+]]
+function setupJumps(player: Player): ()
+	local character, humanoid = getCharacterAndHumanoid(player)
+	if not character or not humanoid then return end
+	
+	-- Start a jumping connnection
+	activeConnections[player][OBJECTIVE_TYPES.Jump] = humanoid.StateChanged:Connect(function(oldState, newState)
+		-- Monitoring if the player is falling (jumping)
+		if newState == Enum.HumanoidStateType.Freefall then
+			-- Fire the jumped event
+			questSignalsManager.FirePlayerJumped(player)
+		end
+	end)
+
+	player.CharacterAdded:Connect(function()
+		setupJumps(player)
+		return
+	end)
+end
+
+
+--[[
+	Setup the run listener connection
+	@param player The player parameter to get character information
+]]
+function setupRunListener(player: Player): ()
+	local character, humanoid = getCharacterAndHumanoid(player)
+	if not character or not humanoid then return end
+	
+	local lastFired = 0
+	local cooldown = 1
+	
+	activeConnections[player][OBJECTIVE_TYPES.Run] = runService.Heartbeat:Connect(function(deltaTime)
+		if humanoid.MoveDirection.Unit.Magnitude > 0 then
+			local currentTime = tick()
+			
+			-- Checking if the 1 second cooldown is done
+			if currentTime - lastFired >= cooldown then
+				
+				-- Fire the running event
+				questSignalsManager.FirePlayerRunning(player)
+				lastFired = currentTime
+			end
+		end
+	end)
+	
+	player.CharacterAdded:Connect(function()
+		setupRunListener(player)
+	end)
+end
+
+--[[
+	Setup the collect connection
+	@param player The player instance
+]]
+--function setupCollect(player: Player): ()
+--	activeConnections[player][OBJECTIVE_TYPES.Collect] = game.ProximityPromptService.PromptTriggered:Connect(function(prompt , playerWhoTriggered)
+--		if playerWhoTriggered == player then
+--			questSignalsManager.FirePlayerCollected(player, {ItemId = prompt:GetAttribute("ItemId")})
+--		end
+--	end)
+--end
+
+function setupTalkToNpc(player: Player): ()
+	activeConnections[player][OBJECTIVE_TYPES.TalkToNpc] = game.ProximityPromptService.PromptTriggered:Connect(function(prompt, playerWhoTriggered)
+		if playerWhoTriggered == player then
+			questSignalsManager.FirePlayerTalkedToNpc(player, {NpcId = prompt:GetAttribute("NpcId")})
+		end
+	end)
+end
+
+function setupKillListener(player: Player): ()
+	for i, character in workspace:GetDescendants() do
+		if character:IsA("Model") then
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+			if humanoid then
+				humanoid.Died:Connect(function()
+					local killer = humanoid.creator.Value
+					if killer == player then
+						questSignalsManager.FirePlayerKilled(killer, {character:GetAttribute("NpcId")})
+					end
+				end)
+			end
+		end
+	end
+end
+
+-- Listener functions for each quest Type
+local questListenerFunctions = {
+	[OBJECTIVE_TYPES.Jump] = function(player: Player)
+		setupJumps(player)
+	end	,
+	[OBJECTIVE_TYPES.Run] = function(player: Player)
+		setupRunListener(player)
+	end,
+	--[OBJECTIVE_TYPES.Collect] = function(player: Player)
+	--	setupCollect(player)
+	--end,
+	[OBJECTIVE_TYPES.TalkToNpc] = function(player: Player)
+		setupTalkToNpc(player)
+	end,
+	[OBJECTIVE_TYPES.Kill] = function(player: Player)
+		setupKillListener(player)
+	end,
+}
+--[[
+	Clear the listener connections
+	
+	@param player Player instance
+	@param questType
+]]
+local function clearConnection(player: Player, questType: string): ()
+	if not activeConnections[player][questType] then return end
+	activeConnections[player][questType]:Disconnect()
+	activeConnections[player][questType] = nil
+end
+
+-- Start the listener depending on the quest type
+questSignalsManager.StartListener:Connect(function(player: Player, questType: string): ()
+	-- Make sure the quest type connection doesn't already exist
+	activeConnections[player] = activeConnections[player] or {}
+	if activeConnections[player][questType] then print("Listener already active") return end
+	
+	local listenerFunction = questListenerFunctions[questType]
+	if listenerFunction then
+		listenerFunction(player)
+	else
+		return
+	end
+end)
+
+-- Stop the listener
+questSignalsManager.StopListener:Connect(function(player: Player, questType): ()
+	clearConnection(player, questType)
+end)
+
+players.PlayerAdded:Connect(function(player: Player): ()
+	-- Add player to active connections to keep track of listeners
+	activeConnections[player] = {}
+end)
+
+return QuestObserver
